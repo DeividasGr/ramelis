@@ -30,8 +30,8 @@ main() {
 
     # libgbm1, libegl1, libegl-mesa0, libgles2, libgl1-mesa-dri: the Mesa EGL/GLES
     # stack for the optional SDL KMS/DRM output (RAMELIS_OUTPUT=kms). The default
-    # output, /dev/fb0, does not need it.
-    local packages=(python3-pygame python3-flask python3-pil
+    # output, /dev/fb0, does not need it. uhubctl: real screen off via USB power.
+    local packages=(python3-pygame python3-flask python3-pil uhubctl
                     libgbm1 libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri)
     local missing=() pkg
     for pkg in "${packages[@]}"; do
@@ -59,6 +59,22 @@ main() {
             $sudo usermod -aG "$group" "$run_user"
         fi
     done
+
+    echo "==> Leidimas valdyti USB maitinima (sudo uhubctl be slaptazodzio)"
+    # Only this one command. A name with a dot is ignored by sudo, so the file
+    # is checked there first and only then moved into place.
+    local sudoers=/etc/sudoers.d/ramelis-uhubctl rule
+    rule="$run_user ALL=(root) NOPASSWD: /usr/sbin/uhubctl"
+    if [ "$($sudo cat "$sudoers" 2>/dev/null)" != "$rule" ]; then
+        echo "$rule" | $sudo tee "$sudoers.new" >/dev/null
+        $sudo chmod 440 "$sudoers.new"
+        if $sudo visudo -cqf "$sudoers.new"; then
+            $sudo mv "$sudoers.new" "$sudoers"
+        else
+            $sudo rm -f "$sudoers.new"
+            echo "    sudoers taisykle netinkama, praleidziama" >&2
+        fi
+    fi
 
     echo "==> systemd paslauga"
     unit_tmp="$(mktemp)"

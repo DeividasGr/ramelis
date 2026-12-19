@@ -4,6 +4,7 @@
 
 No screen needed: the slideshow tests use SDL's dummy video driver."""
 
+import datetime
 import io
 import json
 import os
@@ -108,12 +109,18 @@ class NameValidationTest(unittest.TestCase):
 class StateTest(TempDataMixin, unittest.TestCase):
     def test_settings_survive_restart(self):
         self.state.update_settings({"interval": 300, "shuffle": True, "screen_on": False})
+        self.state.update_settings({"night_off": True, "night_from": "23:30", "power_off": "usb"})
         again = app.State(self.dir)
-        self.assertEqual(again.settings, {"interval": 300, "shuffle": True, "screen_on": False})
+        self.assertEqual(again.settings, dict(app.DEFAULT_SETTINGS, interval=300, shuffle=True,
+                                              screen_on=False, night_off=True,
+                                              night_from="23:30", power_off="usb"))
 
     def test_bad_settings_are_rejected(self):
         for patch in ({"interval": 7}, {"interval": True}, {"interval": "30"},
-                      {"shuffle": 1}, {"volume": 3}, [], None):
+                      {"shuffle": 1}, {"volume": 3}, [], None,
+                      {"night_from": "24:00"}, {"night_to": "6:00"}, {"night_from": 2200},
+                      {"night_from": "06:00"},  # same as night_to
+                      {"power_off": "hdmi"}, {"night_off": "yes"}):
             with self.assertRaises(ValueError, msg=repr(patch)):
                 self.state.update_settings(patch)
 
@@ -141,6 +148,74 @@ class StateTest(TempDataMixin, unittest.TestCase):
         app.repair_data(self.state)
         self.assertEqual(sorted(os.listdir(self.state.thumbs_dir)), sorted([keep, lost_thumb]))
         self.assertNotIn("x.jpg.tmp", os.listdir(self.state.photos_dir))
+
+
+class Clock:
+    """A settable clock for night mode tests."""
+
+    def __init__(self, hhmm):
+        self.set(hhmm)
+
+    def set(self, hhmm):
+        h, m = map(int, hhmm.split(":"))
+        self.now = datetime.datetime(2026, 12, 19, h, m)
+
+    def __call__(self):
+        return self.now
+
+
+class NightModeTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="ramelis-test-")
+        self.clock = Clock("12:00")
+        self.state = app.State(self.dir, clock=self.clock)
+        self.state.update_settings({"night_off": True})  # 22:00-06:00
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def screen(self, hhmm):
+        self.clock.set(hhmm)
+        return self.state.take_commands()["screen_on"]
+
+    def test_window(self):
+        m = app.minutes
+        self.assertTrue(app.in_window(m("23:00"), m("22:00"), m("06:00")))
+        self.assertTrue(app.in_window(m("00:30"), m("22:00"), m("06:00")))
+        self.assertFalse(app.in_window(m("06:00"), m("22:00"), m("06:00")))
+        self.assertTrue(app.in_window(m("01:00"), m("01:00"), m("07:00")))
+        self.assertFalse(app.in_window(m("12:00"), m("01:00"), m("07:00")))
+
+    def test_off_at_night_on_in_the_morning(self):
+        self.assertTrue(self.screen("21:59"))
+        self.assertFalse(self.screen("22:00"))
+        self.assertFalse(self.screen("03:00"))
+        self.assertTrue(self.screen("06:00"))
+        self.assertTrue(self.state.settings["screen_on"])  # night mode never touched it
+
+    def test_disabled_night_mode_does_nothing(self):
+        self.state.update_settings({"night_off": False})
+        self.assertTrue(self.screen("23:00"))
+
+    def test_button_at_night_wakes_until_morning(self):
+        self.clock.set("23:00")
+        result = self.state.update_settings({"screen_on": True})
+        self.assertTrue(result["status"]["screen_on"])
+        self.assertTrue(result["status"]["night"])
+        self.assertTrue(self.screen("23:30"))
+        self.state.update_settings({"screen_on": False})  # off again at night...
+        self.assertFalse(self.screen("23:40"))
+        self.assertTrue(self.state.settings["screen_on"])  # ...is not a permanent off
+        self.assertTrue(self.screen("07:00"))
+        self.state.update_settings({"screen_on": True})
+        self.assertFalse(self.screen("22:30"))  # yesterday's wake-up does not carry over
+
+    def test_manual_off_in_the_daytime_survives_the_night(self):
+        self.clock.set("15:00")
+        self.state.update_settings({"screen_on": False})
+        self.assertFalse(self.screen("23:00"))
+        self.assertFalse(self.screen("08:00"))
+        self.assertFalse(app.State(self.dir, clock=self.clock).settings["screen_on"])
 
 
 class PlaylistTest(unittest.TestCase):
@@ -235,10 +310,96 @@ class WebTest(TempDataMixin, unittest.TestCase):
         self.assertEqual(self.state.take_commands()["show"], name)
 
         res = self.client.post("/api/settings", json={"screen_on": False, "interval": 3600})
-        self.assertEqual(res.get_json()["settings"],
-                         {"screen_on": False, "interval": 3600, "shuffle": False})
+        body = res.get_json()
+        self.assertEqual(body["settings"],
+                         dict(app.DEFAULT_SETTINGS, screen_on=False, interval=3600))
+        self.assertFalse(body["status"]["screen_on"])
+        res = self.client.post("/api/settings", json={"night_off": True, "night_from": "21:30",
+                                                      "night_to": "07:15", "power_off": "usb"})
+        self.assertEqual(res.status_code, 200)
+        state = self.client.get("/api/state").get_json()
+        self.assertEqual(state["settings"]["night_from"], "21:30")
+        self.assertIn("night", state["status"])
+        self.assertRegex(state["status"]["time"], r"^\d\d:\d\d$")
+        self.assertIs(state["usb_power_available"], False)
         self.assertEqual(self.client.post("/api/settings", json={"interval": 5}).status_code, 400)
         self.assertEqual(self.client.post("/api/settings", data="x").status_code, 400)
+
+
+class FakePower:
+    available = True
+
+    def __init__(self):
+        self.calls = []
+
+    def set(self, on):
+        self.calls.append(on)
+        return True
+
+
+class UsbPowerTest(TempDataMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        os.environ["SDL_VIDEODRIVER"] = "dummy"
+        self._fade, app.FADE_SECONDS = app.FADE_SECONDS, 0.05
+        self.power = FakePower()
+        self.show = app.Slideshow(self.state, windowed=True, power=self.power)
+
+    def tearDown(self):
+        app.pygame.quit()
+        app.FADE_SECONDS = self._fade
+        super().tearDown()
+
+    def test_black_mode_never_touches_usb(self):
+        self.add()
+        self.show.step(0)
+        self.state.update_settings({"screen_on": False})
+        self.show.step(0)
+        self.state.update_settings({"screen_on": True})
+        self.show.step(0)
+        self.assertEqual(self.power.calls, [])
+
+    def test_usb_mode_cuts_power_after_fade_and_restores_before(self):
+        self.add()
+        self.state.update_settings({"power_off": "usb"})
+        self.show.step(0)
+        self.assertEqual(self.power.calls, [])
+        self.state.update_settings({"screen_on": False})
+        self.show.step(0)
+        self.assertEqual(self.show.shown_key, ("off",))
+        self.assertEqual(self.power.calls, [False])
+        self.show.step(0)
+        self.assertEqual(self.power.calls, [False])  # no repeated calls
+        self.state.update_settings({"screen_on": True})
+        self.show.step(0)
+        self.assertEqual(self.power.calls, [False, True])
+        self.assertEqual(self.show.shown_key[0], "photo")
+        self.assertEqual(len(self.show._repaint_at), 2)
+        self.show._repaint_at = [0, 0]
+        self.show.step(0)
+        self.show.step(0)
+        self.assertEqual(self.show._repaint_at, [])
+
+    def test_switching_mode_while_off(self):
+        self.add()
+        self.state.update_settings({"screen_on": False})
+        self.show.step(0)
+        self.state.update_settings({"power_off": "usb"})
+        self.show.step(0)
+        self.assertEqual(self.power.calls, [False])
+        self.state.update_settings({"power_off": "black"})
+        self.show.step(0)
+        self.assertEqual(self.power.calls, [False, True])  # still black, but powered
+
+    def test_stop_restores_power(self):
+        self.add()
+        self.state.update_settings({"power_off": "usb", "screen_on": False})
+        self.show.step(0)
+        self.assertEqual(self.power.calls, [False])
+        self.show.stop()
+        self.show.run()
+        self.assertEqual(self.power.calls, [False, True])
+        self.assertFalse(self.show.usb_off)
 
 
 @unittest.skipIf(os.environ.get("RAMELIS_SKIP_DISPLAY"), "display tests disabled")

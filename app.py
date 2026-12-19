@@ -9,15 +9,18 @@ Everything the two threads share lives in `State` and is guarded by its lock.
 
 import argparse
 import bisect
+import datetime
 import json
 import logging
 import mmap
 import os
 import random
 import re
+import shutil
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -37,7 +40,15 @@ THUMB_SIZE = 240
 PHOTO_QUALITY = 88
 THUMB_QUALITY = 80
 INTERVALS = (10, 30, 60, 300, 900, 3600)  # seconds
-DEFAULT_SETTINGS = {"interval": 30, "screen_on": True, "shuffle": False}
+DEFAULT_SETTINGS = {
+    "interval": 30, "screen_on": True, "shuffle": False,
+    # Night mode: screen off from night_from to night_to (local time, may wrap past midnight).
+    "night_off": False, "night_from": "22:00", "night_to": "06:00",
+    # How "off" is done: "black" screen, or "usb" = cut power to the Pi's USB ports.
+    "power_off": "black",
+}
+POWER_MODES = ("black", "usb")
+TIME_RE = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
 DEFAULT_PORT = 8080
 FADE_SECONDS = 1.0
 FADE_FPS = 30
@@ -155,13 +166,33 @@ def validate_settings(patch):
         if key == "interval":
             if type(value) is not int or value not in INTERVALS:
                 raise ValueError("interval must be one of %s" % (INTERVALS,))
-        elif key in ("screen_on", "shuffle"):
+        elif key in ("screen_on", "shuffle", "night_off"):
             if type(value) is not bool:
                 raise ValueError("%s must be true or false" % key)
+        elif key in ("night_from", "night_to"):
+            if not isinstance(value, str) or not TIME_RE.fullmatch(value):
+                raise ValueError("%s must be a time like 22:00" % key)
+        elif key == "power_off":
+            if value not in POWER_MODES:
+                raise ValueError("power_off must be one of %s" % (POWER_MODES,))
         else:
             raise ValueError("unknown setting: %s" % key)
         clean[key] = value
     return clean
+
+
+def minutes(hhmm):
+    hours, mins = hhmm.split(":")
+    return int(hours) * 60 + int(mins)
+
+
+def in_window(t, start, end):
+    """Is minute-of-day t in [start, end)? The window may wrap past midnight."""
+    if start == end:
+        return False
+    if start < end:
+        return start <= t < end
+    return t >= start or t < end
 
 
 def _remove_quietly(path):
@@ -179,7 +210,8 @@ class State:
     The display thread only reads it through take_commands() and reports back
     with set_current(); the web thread changes it through the other methods."""
 
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, clock=datetime.datetime.now):
+        self.clock = clock  # local time, for night mode
         self.data_dir = os.path.abspath(data_dir)
         self.photos_dir = os.path.join(self.data_dir, "photos")
         self.thumbs_dir = os.path.join(self.data_dir, "thumbs")
@@ -195,6 +227,9 @@ class State:
         self.current = None  # name of the photo on screen
         self._next = False
         self._show = None
+        # Screen switched on by hand during the night: stays on until the night ends.
+        self._night_wake = False
+        self.usb_power_available = False  # set by main() when uhubctl is installed
 
     def _load_settings(self):
         settings = dict(DEFAULT_SETTINGS)
@@ -223,17 +258,43 @@ class State:
             os.fsync(f.fileno())
         os.replace(tmp, self.settings_path)
 
+    def _status(self):  # caller holds the lock
+        """Whether the screen should be on right now, with night mode applied.
+
+        Night mode acts on its own and does not change settings["screen_on"],
+        so a manual "off" in the daytime still survives a reboot."""
+        s = self.settings
+        now = self.clock()
+        night = s["night_off"] and in_window(now.hour * 60 + now.minute,
+                                             minutes(s["night_from"]), minutes(s["night_to"]))
+        if not night:
+            self._night_wake = False
+        return {"screen_on": s["screen_on"] and (not night or self._night_wake),
+                "night": night, "time": now.strftime("%H:%M")}
+
     def snapshot(self):
         with self.lock:
             return {"settings": dict(self.settings), "photos": list(self.photos),
-                    "current": self.current}
+                    "current": self.current, "status": self._status()}
 
     def update_settings(self, patch):
         clean = validate_settings(patch)
         with self.lock:
+            merged = dict(self.settings, **clean)
+            if merged["night_from"] == merged["night_to"]:
+                raise ValueError("night_from and night_to must differ")
+            screen = clean.pop("screen_on", None)
             self.settings.update(clean)
+            if screen is not None:
+                if self._status()["night"]:
+                    # At night the button only wakes the screen until morning.
+                    self._night_wake = screen
+                    if screen:
+                        self.settings["screen_on"] = True
+                else:
+                    self.settings["screen_on"] = screen
             self._save_settings()
-            result = dict(self.settings)
+            result = {"settings": dict(self.settings), "status": self._status()}
         self.wake.set()
         return result
 
@@ -274,6 +335,7 @@ class State:
         """For the display loop: settings and photos now, plus pending commands (cleared)."""
         with self.lock:
             cmd = {"settings": dict(self.settings), "photos": list(self.photos),
+                   "screen_on": self._status()["screen_on"],
                    "next": self._next, "show": self._show}
             self._next = False
             self._show = None
@@ -374,7 +436,8 @@ def create_app(state):
         snap = state.snapshot()
         return jsonify(photos=snap["photos"][::-1],  # newest first
                        current=snap["current"], settings=snap["settings"],
-                       intervals=list(INTERVALS))
+                       status=snap["status"], intervals=list(INTERVALS),
+                       usb_power_available=state.usb_power_available)
 
     @app.post("/api/upload")
     def api_upload():
@@ -420,10 +483,10 @@ def create_app(state):
     @app.post("/api/settings")
     def api_settings():
         try:
-            settings = state.update_settings(request.get_json(silent=True))
+            result = state.update_settings(request.get_json(silent=True))
         except ValueError as exc:
             return jsonify(error=str(exc)), 400
-        return jsonify(settings=settings)
+        return jsonify(result)
 
     @app.get("/thumbs/<name>")
     def thumb(name):
@@ -454,7 +517,7 @@ INDEX_HTML = """<!doctype html>
   h2 { margin: 0 0 12px; font-size: 1.05rem; color: var(--muted); font-weight: 500; }
   main { max-width: 720px; margin: 0 auto; padding: 0 12px 40px; }
   section { background: var(--card); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
-  button, select { font: inherit; color: var(--fg); background: #2a2a2a; border: 1px solid var(--line);
+  button, select, input[type=time] { font: inherit; color: var(--fg); background: #2a2a2a; border: 1px solid var(--line);
                    border-radius: 10px; padding: 10px 14px; min-height: 48px; cursor: pointer; }
   button:disabled { opacity: .5; }
   .primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
@@ -463,8 +526,9 @@ INDEX_HTML = """<!doctype html>
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
   .row > * { flex: 1 1 150px; }
   .row + .row { margin-top: 10px; }
+  .row + label { margin-top: 8px; }
   label { display: flex; align-items: center; gap: 10px; min-height: 48px; }
-  label select { flex: 1; }
+  label select, label input[type=time] { flex: 1; min-width: 0; }
   input[type=checkbox] { width: 24px; height: 24px; accent-color: var(--accent); }
   .muted { color: var(--muted); font-size: .9rem; }
   #msg { margin: 10px 2px 0; }
@@ -497,6 +561,20 @@ INDEX_HTML = """<!doctype html>
       <label>Keisti kas <select id="interval"></select></label>
       <label><input id="shuffle" type="checkbox"> Maišyti</label>
     </div>
+  </section>
+
+  <section>
+    <h2>Naktinis režimas</h2>
+    <label><input id="night" type="checkbox"> Išjungti ekraną naktį</label>
+    <div class="row">
+      <label>nuo <input id="night-from" type="time" required></label>
+      <label>iki <input id="night-to" type="time" required></label>
+    </div>
+    <label>Išjungimo būdas <select id="power">
+      <option value="black">Juodas ekranas</option>
+      <option value="usb">Atjungti USB maitinimą</option>
+    </select></label>
+    <p id="power-note" class="muted"></p>
   </section>
 
   <section>
@@ -538,8 +616,24 @@ function renderSettings() {
   }
   sel.value = String(s.interval);
   $("shuffle").checked = s.shuffle;
-  $("screen").textContent = s.screen_on ? "Ekranas: įjungtas" : "Ekranas: išjungtas";
-  $("screen").classList.toggle("off", !s.screen_on);
+  const st = state.status;
+  $("screen").textContent = st.screen_on ? "Ekranas: įjungtas"
+    : (st.night ? "Ekranas: išjungtas (naktis)" : "Ekranas: išjungtas");
+  $("screen").classList.toggle("off", !st.screen_on);
+
+  $("night").checked = s.night_off;
+  // Do not overwrite a time field while the user is editing it.
+  if (document.activeElement !== $("night-from")) $("night-from").value = s.night_from;
+  if (document.activeElement !== $("night-to")) $("night-to").value = s.night_to;
+  $("power").value = s.power_off;
+  $("power").options[1].disabled = !state.usb_power_available && s.power_off !== "usb";
+  let note = "Rėmelio laikas dabar: " + st.time + ".";
+  if (!state.usb_power_available) {
+    note += " USB maitinimo valdymas nepasiekiamas (reikia uhubctl, žr. README).";
+  } else if (s.power_off === "usb") {
+    note += " Išjungiami visi Pi USB lizdai: apšvietimas užges, jei ekranas maitinamas iš Pi USB.";
+  }
+  $("power-note").textContent = note;
 }
 
 function renderGrid() {
@@ -595,6 +689,7 @@ async function saveSettings(patch) {
   try {
     const data = await api("POST", "/api/settings", patch);
     state.settings = data.settings;
+    state.status = data.status;
   } catch (e) {
     say(e.message, true);
   }
@@ -646,7 +741,15 @@ $("next").onclick = async () => {
   try { await api("POST", "/api/next"); setTimeout(refresh, 1500); }
   catch (e) { say(e.message, true); }
 };
-$("screen").onclick = () => saveSettings({screen_on: !state.settings.screen_on});
+$("screen").onclick = () => saveSettings({screen_on: !state.status.screen_on});
+$("night").onchange = (e) => saveSettings({night_off: e.target.checked});
+for (const id of ["night-from", "night-to"]) {
+  $(id).onchange = (e) => {
+    const value = e.target.value.slice(0, 5);  // "HH:MM" (some browsers add seconds)
+    if (value) saveSettings({[id === "night-from" ? "night_from" : "night_to"]: value});
+  };
+}
+$("power").onchange = (e) => saveSettings({power_off: e.target.value});
 $("interval").onchange = (e) => saveSettings({interval: Number(e.target.value)});
 $("shuffle").onchange = (e) => saveSettings({shuffle: e.target.checked});
 
@@ -743,14 +846,53 @@ def quiet_console(tty="/dev/tty1"):
         log.warning("Cannot quiet %s (%s): the console cursor may show", tty, exc)
 
 
+class UsbPower:
+    """Real "screen off": cut power to the Pi's USB ports with uhubctl, which
+    also turns off the display (backlight included) if it is powered from them.
+
+    Raspberry Pi 3B: all four ports switch together (hub 1-1, port 2); Wi-Fi
+    and Ethernet are not affected. Other boards: set RAMELIS_UHUBCTL_ARGS.
+    Runs `sudo -n uhubctl`; install.sh adds the sudoers rule for it."""
+
+    def __init__(self, args=None):
+        self.args = (args or os.environ.get("RAMELIS_UHUBCTL_ARGS") or "-l 1-1 -p 2").split()
+        self.path = shutil.which("uhubctl") or next(
+            (p for p in ("/usr/sbin/uhubctl", "/usr/bin/uhubctl") if os.path.exists(p)), None)
+
+    @property
+    def available(self):
+        return self.path is not None
+
+    def set(self, on):
+        if not self.path:
+            return False
+        cmd = [self.path] + self.args + ["-a", "on" if on else "off"]
+        if os.geteuid() != 0:
+            cmd = ["sudo", "-n"] + cmd
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log.error("uhubctl failed: %s", exc)
+            return False
+        if result.returncode != 0:
+            log.error("uhubctl failed (%d): %s", result.returncode,
+                      (result.stderr or result.stdout).strip())
+            return False
+        log.info("USB power %s", "on" if on else "off")
+        return True
+
+
 class Slideshow:
     """Draws photos full screen and crossfades between them.
 
     Must run in the main thread (SDL requirement). Call step() in a loop, or run()."""
 
-    def __init__(self, state, port=DEFAULT_PORT, windowed=False):
+    def __init__(self, state, port=DEFAULT_PORT, windowed=False, power=None):
         self.state = state
         self.port = port
+        self.power = power  # UsbPower, or None (dev mode: never touch USB power)
+        self.usb_off = False
+        self._repaint_at = []  # times to re-send the frame after the display powers up
         self.fb = None  # Framebuffer when drawing to /dev/fb0 instead of via SDL
         pygame.font.init()
         if windowed:
@@ -809,10 +951,23 @@ class Slideshow:
 
     def run(self):
         try:
+            if self.power and self.state.snapshot()["settings"]["power_off"] == "usb":
+                self._set_usb_power(True)  # in case a crash left it off
             while self.running:
                 self.step()
         finally:
+            if self.usb_off:
+                self.power.set(True)  # never leave the display unpowered when we stop
             pygame.quit()
+
+    def _set_usb_power(self, on):
+        self.power.set(on)  # failures are logged; do not retry every loop
+        self.usb_off = not on
+        if on:
+            # The display needs a few seconds to wake up, and the console may
+            # redraw over the framebuffer on HDMI hotplug: send the frame again.
+            now = time.monotonic()
+            self._repaint_at = [now + 3, now + 8]
 
     def step(self, wait=IDLE_WAIT):
         """One pass of the display loop: sleep until woken or `wait` passes,
@@ -824,7 +979,7 @@ class Slideshow:
         settings, photos = cmd["settings"], cmd["photos"]
         now = time.monotonic()
 
-        if not settings["screen_on"]:
+        if not cmd["screen_on"]:
             key = ("off",)
         elif not photos:
             key = ("message", self._web_address(now))
@@ -840,21 +995,31 @@ class Slideshow:
                 name = current  # e.g. screen switched back on: resume where we were
             key = ("photo", name)
 
-        if key == self.shown_key:
-            return
-        surface = self._render(key)
-        if surface is None:  # photo could not be loaded: skip it at the next interval
-            self.current_name = key[1]
-            self.last_switch = now
-            return
-        self._crossfade(surface)
-        self.shown, self.shown_key = surface, key
-        if key[0] == "photo":
-            self.current_name = key[1]
-            self.last_switch = time.monotonic()
-            self.state.set_current(key[1])
-        else:
-            self.state.set_current(None)
+        usb_off_wanted = (key == ("off",) and settings["power_off"] == "usb"
+                          and self.power is not None and self.power.available)
+        if self.usb_off and not usb_off_wanted:
+            self._set_usb_power(True)  # power first, then fade in
+
+        if key != self.shown_key:
+            surface = self._render(key)
+            if surface is None:  # photo could not be loaded: skip it at the next interval
+                self.current_name = key[1]
+                self.last_switch = now
+                return
+            self._crossfade(surface)
+            self.shown, self.shown_key = surface, key
+            if key[0] == "photo":
+                self.current_name = key[1]
+                self.last_switch = time.monotonic()
+                self.state.set_current(key[1])
+            else:
+                self.state.set_current(None)
+        elif self._repaint_at and now >= self._repaint_at[0]:
+            self._repaint_at.pop(0)
+            self._present()
+
+        if usb_off_wanted and not self.usb_off:
+            self._set_usb_power(False)  # after the fade to black
 
     def _web_address(self, now):
         if now - self._url_checked >= IP_RECHECK_SECONDS:  # the IP may change (DHCP)
@@ -970,7 +1135,9 @@ def main(argv=None):
     threading.Thread(target=server.serve_forever, name="web", daemon=True).start()
     log.info("Control page: %s", web_address(args.port))
 
-    show = Slideshow(state, port=args.port, windowed=args.windowed)
+    power = None if args.windowed else UsbPower()
+    state.usb_power_available = bool(power and power.available)
+    show = Slideshow(state, port=args.port, windowed=args.windowed, power=power)
     signal.signal(signal.SIGTERM, show.stop)  # systemctl stop: exit cleanly
     try:
         show.run()

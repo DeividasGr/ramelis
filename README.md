@@ -100,13 +100,40 @@ Kiti parametrai: `py app.py --help` (`--port`, `--host`, `--data`).
 Valdymo puslapis **neturi slaptažodžio**: jį gali naudoti bet kas jūsų namų tinkle. Tai tinka
 namų Wi-Fi tinklui, bet neperadresuokite 8080 prievado maršrutizatoriuje į internetą.
 
-## Ekrano išjungimas
+## Ekrano išjungimas ir naktinis režimas
 
-Mygtukas „Ekranas: išjungtas“ šiuo metu tik rodo juodą ekraną. Ekrano foninis apšvietimas
-išjungiamas tik fiziniu jungikliu ant ekrano. Galimas patobulinimas ateityje: jei ekranas
-maitinamas iš Pi USB lizdo, [`uhubctl`](https://github.com/mvp/uhubctl) gali atjungti USB
-maitinimą (pvz. `sudo uhubctl -l 1-1 -p 2 -a off`, tikslią komandą žr. uhubctl README). Pi 3B visi USB lizdai (ir Ethernet) išjungiami kartu,
-Wi-Fi tai neliečia.
+Valdymo puslapio skiltyje **Naktinis režimas**:
+
+- **Išjungti ekraną naktį**, **nuo** / **iki** (pvz., 22:00–06:00): ekranas pats išsijungia ir
+  ryte vėl įsijungia. Jei naktį paspausite „Ekranas“, jis įsijungs iki ryto, o kitą naktį
+  vėl išsijungs. Dieną rankiniu būdu išjungtas ekranas lieka išjungtas (ir po perkrovimo).
+  Laikas imamas iš Pi laikrodžio: puslapyje matosi „Rėmelio laikas dabar“. Jei jis neteisingas,
+  nustatykite laiko juostą: `sudo timedatectl set-timezone Europe/Vilnius`.
+- **Išjungimo būdas**:
+  - **Juodas ekranas**: rodomas juodas vaizdas, bet ekrano apšvietimas dega
+    (jį išjungia tik fizinis jungiklis ant ekrano).
+  - **Atjungti USB maitinimą**: su [`uhubctl`](https://github.com/mvp/uhubctl) išjungiamas
+    Pi USB lizdų maitinimas. Jei ekranas maitinamas iš Pi USB lizdo, jis užgęsta visiškai, kartu
+    su apšvietimu. Įjungus maitinimas grąžinamas ir vaizdas po kelių sekundžių atsiranda vėl.
+    Pi 3B visi 4 USB lizdai išjungiami kartu (Wi-Fi ir Ethernet lieka veikti), tad tuo metu
+    neveiks ir kiti USB įrenginiai. Jei ekranas maitinamas atskiru adapteriu, šis būdas
+    apšvietimo neišjungs.
+
+`./install.sh` įdiegia `uhubctl` ir leidžia paslaugai paleisti būtent šią vieną komandą per
+`sudo` be slaptažodžio (`/etc/sudoers.d/ramelis-uhubctl`). Išbandyti rankiniu būdu:
+
+```bash
+sudo uhubctl                       # parodo USB šakotuvus ir prievadus
+sudo uhubctl -l 1-1 -p 2 -a off    # išjungti USB maitinimą (Pi 3B)
+sudo uhubctl -l 1-1 -p 2 -a on     # įjungti
+```
+
+Kitam Pi modeliui ar šakotuvui argumentus galima pakeisti: `sudo systemctl edit ramelis`,
+
+```ini
+[Service]
+Environment="RAMELIS_UHUBCTL_ARGS=-l 1-1 -p 2"
+```
 
 ## Fiksuotas IP adresas
 
