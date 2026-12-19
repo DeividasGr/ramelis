@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Ramelis - a DIY digital photo frame for a Raspberry Pi.
+
+One process, two threads:
+  * main thread: pygame slideshow (on the Pi straight to the screen via DRM/KMS),
+  * background thread: Flask web control page on port 8080.
+Everything the two threads share lives in `State` and is guarded by its lock.
+"""
+
+import bisect
+import json
+import logging
+import os
+import random
+import re
+import threading
+import time
+import uuid
+
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+
+SCREEN_W, SCREEN_H = 1024, 600
+THUMB_SIZE = 240
+PHOTO_QUALITY = 88
+THUMB_QUALITY = 80
+INTERVALS = (10, 30, 60, 300, 900, 3600)  # seconds
+DEFAULT_SETTINGS = {"interval": 30, "screen_on": True, "shuffle": False}
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# We generate every name ourselves: <ms timestamp>_<random hex>.jpg, so sorting
+# by name is sorting by upload time. Anything else is rejected (no path traversal).
+NAME_RE = re.compile(r"\d{13}_[0-9a-f]{8}\.jpg")
+
+log = logging.getLogger("ramelis")
+
+
+# --- Image processing ---------------------------------------------------------
+
+class NotAnImage(ValueError):
+    """The uploaded file could not be decoded as an image."""
+
+
+def is_valid_name(name):
+    return isinstance(name, str) and NAME_RE.fullmatch(name) is not None
+
+
+def new_photo_name():
+    return "%013d_%s.jpg" % (int(time.time() * 1000), uuid.uuid4().hex[:8])
+
+
+def fit_size(w, h, box_w, box_h):
+    """Largest size with the w:h aspect ratio that fits into box_w x box_h."""
+    scale = min(box_w / w, box_h / h)
+    return max(1, round(w * scale)), max(1, round(h * scale))
+
+
+def load_oriented(src):
+    """Open an image (path or file object), apply its EXIF orientation, return RGB.
+
+    Raises NotAnImage if Pillow cannot decode it."""
+    try:
+        img = Image.open(src)
+        # JPEG only (a no-op for other formats): let libjpeg decode at 1/2, 1/4
+        # or 1/8 scale. Much faster and far less memory for 12+ MP phone photos.
+        # The result is still at least this big on both sides, so it is enough
+        # whichever way the photo is rotated afterwards.
+        side = max(SCREEN_W, SCREEN_H)
+        img.draft("RGB", (side, side))
+        img.load()
+    except Exception as exc:  # Pillow raises many different exception types
+        raise NotAnImage(str(exc)) from exc
+    try:
+        img = ImageOps.exif_transpose(img)
+    except Exception as exc:
+        log.warning("Ignoring broken EXIF orientation: %s", exc)
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    return img
+
+
+def compose_frame(img, width=SCREEN_W, height=SCREEN_H):
+    """Fit img into width x height without cropping and fill the empty space
+    with a blurred, darkened copy of the same photo (like phones do).
+
+    Returns (frame, fitted): the full screen image and the fitted photo alone."""
+    fw, fh = fit_size(img.width, img.height, width, height)
+    fitted = img.resize((fw, fh), Image.Resampling.LANCZOS, reducing_gap=2.0)
+    if (fw, fh) == (width, height):
+        return fitted, fitted
+    # Blur a tiny copy (1/8 of the screen) and scale it up: blurring at full
+    # size takes seconds on a Pi 3, this takes milliseconds and looks the same.
+    small = ImageOps.fit(fitted, (max(1, width // 8), max(1, height // 8)),
+                         Image.Resampling.BILINEAR)
+    small = small.filter(ImageFilter.GaussianBlur(radius=5))
+    small = ImageEnhance.Brightness(small).enhance(0.45)
+    frame = small.resize((width, height), Image.Resampling.BICUBIC)
+    frame.paste(fitted, ((width - fw) // 2, (height - fh) // 2))
+    return frame, fitted
+
+
+def make_thumbnail(img):
+    return ImageOps.fit(img, (THUMB_SIZE, THUMB_SIZE), Image.Resampling.LANCZOS)
+
+
+def save_jpeg(img, path, quality):
+    """Write atomically, so a half-written file is never shown or served."""
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        img.save(f, "JPEG", quality=quality, optimize=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def process_upload(src, photos_dir, thumbs_dir):
+    """Turn an uploaded image into a screen-sized JPEG plus a square thumbnail.
+
+    Returns the new file name. Raises NotAnImage for anything that is not an image."""
+    img = load_oriented(src)
+    frame, fitted = compose_frame(img)
+    del img
+    name = new_photo_name()
+    # Thumbnail first: once the photo exists it shows up in the list.
+    save_jpeg(make_thumbnail(fitted), os.path.join(thumbs_dir, name), THUMB_QUALITY)
+    save_jpeg(frame, os.path.join(photos_dir, name), PHOTO_QUALITY)
+    return name
+
+
+# --- Shared state ---------------------------------------------------------------
+
+def validate_settings(patch):
+    """Check a (partial) settings dict. Returns a clean copy or raises ValueError."""
+    if not isinstance(patch, dict):
+        raise ValueError("settings must be an object")
+    clean = {}
+    for key, value in patch.items():
+        if key == "interval":
+            if type(value) is not int or value not in INTERVALS:
+                raise ValueError("interval must be one of %s" % (INTERVALS,))
+        elif key in ("screen_on", "shuffle"):
+            if type(value) is not bool:
+                raise ValueError("%s must be true or false" % key)
+        else:
+            raise ValueError("unknown setting: %s" % key)
+        clean[key] = value
+    return clean
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log.warning("Cannot remove %s: %s", path, exc)
+
+
+class State:
+    """Everything the web thread and the display thread share.
+
+    The display thread only reads it through take_commands() and reports back
+    with set_current(); the web thread changes it through the other methods."""
+
+    def __init__(self, data_dir):
+        self.data_dir = os.path.abspath(data_dir)
+        self.photos_dir = os.path.join(self.data_dir, "photos")
+        self.thumbs_dir = os.path.join(self.data_dir, "thumbs")
+        self.tmp_dir = os.path.join(self.data_dir, "tmp")
+        self.settings_path = os.path.join(self.data_dir, "settings.json")
+        for d in (self.photos_dir, self.thumbs_dir, self.tmp_dir):
+            os.makedirs(d, exist_ok=True)
+
+        self.lock = threading.Lock()
+        self.wake = threading.Event()  # set to wake the display loop early
+        self.settings = self._load_settings()
+        self.photos = sorted(n for n in os.listdir(self.photos_dir) if is_valid_name(n))
+        self.current = None  # name of the photo on screen
+        self._next = False
+        self._show = None
+
+    def _load_settings(self):
+        settings = dict(DEFAULT_SETTINGS)
+        try:
+            with open(self.settings_path, encoding="utf-8") as f:
+                stored = json.load(f)
+        except FileNotFoundError:
+            return settings
+        except (OSError, ValueError) as exc:
+            log.warning("Cannot read %s (%s), using defaults", self.settings_path, exc)
+            return settings
+        if not isinstance(stored, dict):
+            return settings
+        for key, value in stored.items():
+            try:
+                settings.update(validate_settings({key: value}))
+            except ValueError:
+                log.warning("Ignoring bad setting %s=%r", key, value)
+        return settings
+
+    def _save_settings(self):  # caller holds the lock
+        tmp = self.settings_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.settings, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.settings_path)
+
+    def snapshot(self):
+        with self.lock:
+            return {"settings": dict(self.settings), "photos": list(self.photos),
+                    "current": self.current}
+
+    def update_settings(self, patch):
+        clean = validate_settings(patch)
+        with self.lock:
+            self.settings.update(clean)
+            self._save_settings()
+            result = dict(self.settings)
+        self.wake.set()
+        return result
+
+    def add_photo(self, name, show=True):
+        with self.lock:
+            if name not in self.photos:
+                bisect.insort(self.photos, name)
+            if show:
+                self._show = name
+        self.wake.set()
+
+    def delete_photo(self, name):
+        with self.lock:
+            if name not in self.photos:
+                return False
+            self.photos.remove(name)
+            if self._show == name:
+                self._show = None
+        _remove_quietly(os.path.join(self.photos_dir, name))
+        _remove_quietly(os.path.join(self.thumbs_dir, name))
+        self.wake.set()
+        return True
+
+    def request_next(self):
+        with self.lock:
+            self._next = True
+        self.wake.set()
+
+    def request_show(self, name):
+        with self.lock:
+            if name not in self.photos:
+                return False
+            self._show = name
+        self.wake.set()
+        return True
+
+    def take_commands(self):
+        """For the display loop: settings and photos now, plus pending commands (cleared)."""
+        with self.lock:
+            cmd = {"settings": dict(self.settings), "photos": list(self.photos),
+                   "next": self._next, "show": self._show}
+            self._next = False
+            self._show = None
+        return cmd
+
+    def set_current(self, name):
+        with self.lock:
+            self.current = name
+
+
+def repair_data(state):
+    """Clean up after a crash or power cut: drop half-written files and orphaned
+    thumbnails, recreate missing thumbnails."""
+    for d in (state.photos_dir, state.thumbs_dir):
+        for n in os.listdir(d):
+            if n.endswith(".tmp"):
+                _remove_quietly(os.path.join(d, n))
+    for n in os.listdir(state.tmp_dir):
+        _remove_quietly(os.path.join(state.tmp_dir, n))
+    photos = set(state.snapshot()["photos"])
+    for n in os.listdir(state.thumbs_dir):
+        if is_valid_name(n) and n not in photos:
+            _remove_quietly(os.path.join(state.thumbs_dir, n))
+    for n in sorted(photos):
+        thumb = os.path.join(state.thumbs_dir, n)
+        if os.path.exists(thumb):
+            continue
+        try:
+            with Image.open(os.path.join(state.photos_dir, n)) as img:
+                save_jpeg(make_thumbnail(img.convert("RGB")), thumb, THUMB_QUALITY)
+            log.info("Recreated thumbnail %s", n)
+        except Exception as exc:
+            log.warning("Cannot recreate thumbnail %s: %s", n, exc)
+
+
+class Playlist:
+    """Decides which photo comes next."""
+
+    def __init__(self, rng=None):
+        self.rng = rng or random.Random()
+        self._bag = []  # shuffle mode: photos not shown yet in this round
+
+    def next(self, photos, current, shuffle):
+        """photos: sorted names. current: name on screen now (may be gone already)."""
+        if not photos:
+            return None
+        if len(photos) == 1:
+            return photos[0]
+        if shuffle:
+            # Every photo once per round, in random order, never the same twice in a row.
+            alive = set(photos)
+            self._bag = [p for p in self._bag if p in alive]
+            while True:
+                if not self._bag:
+                    self._bag = [p for p in photos if p != current]
+                    self.rng.shuffle(self._bag)
+                candidate = self._bag.pop()
+                if candidate != current:
+                    return candidate
+        # In upload order, wrapping around. bisect also works if current was deleted.
+        i = bisect.bisect_right(photos, current) if current else 0
+        return photos[i % len(photos)]
