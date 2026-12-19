@@ -119,6 +119,9 @@ Valdymo puslapio skiltyje **Naktinis režimas**:
     neveiks ir kiti USB įrenginiai. Jei ekranas maitinamas atskiru adapteriu, šis būdas
     apšvietimo neišjungs.
 
+Naudojant USB būdą, būtinai nustatykite raišką `cmdline.txt` faile (žr. „Trikčių šalinimas“ →
+„Vaizdas ištemptas“), kitaip po įjungimo vaizdas gali būti ištemptas.
+
 `./install.sh` įdiegia `uhubctl` ir leidžia paslaugai paleisti būtent šią vieną komandą per
 `sudo` be slaptažodžio (`/etc/sudoers.d/ramelis-uhubctl`). Išbandyti rankiniu būdu:
 
@@ -167,10 +170,19 @@ gali palikti HDMI išvestį juodą, kol sistema nepaleidžiama iš naujo.
 - Ar ne pats ekranas išjungtas: patikrinkite mygtuką „Ekranas“ valdymo puslapyje.
 - Bandykite rankiniu būdu: `sudo systemctl stop ramelis && python3 app.py`, klaidos matysis iškart.
 
-**Netinkama raiška** (žurnale `Screen is not 1024x600`): programa nuotraukas pritaiko prie bet kokios
-raiškos, bet ryškiausias vaizdas būna esant 1024x600. Priverstinai raišką galima nustatyti
-`/boot/firmware/cmdline.txt` eilutės gale pridėjus ` video=HDMI-A-1:1024x600@60` (vienoje eilutėje)
-ir perkrovus Pi.
+**Vaizdas ištemptas ar pasislinkęs, ypač po ekrano išjungimo per USB**: kai ekranas vėl gauna
+maitinimą, Pi jį aptinka iš naujo. Jei ekranas dar nespėjo atsakyti, Pi parenka atsarginę raišką
+(pvz., 1024x768), o 1024x600 vaizdas ištempiamas. Sprendimas: priverstinai nustatyti raišką.
+Ši eilutė pridedama `/boot/firmware/cmdline.txt` gale (failas turi likti **viena eilutė**):
+
+```bash
+sudo cp /boot/firmware/cmdline.txt /boot/firmware/cmdline.txt.bak
+grep -q "video=HDMI-A-1" /boot/firmware/cmdline.txt || sudo sed -i '1 s/$/ video=HDMI-A-1:1024x600@60/' /boot/firmware/cmdline.txt
+cat /boot/firmware/cmdline.txt   # patikrinkite, ar viena eilutė
+sudo reboot
+```
+
+Tą patį padeda ir tada, kai žurnale matosi `Screen is not 1024x600`.
 
 **Matosi konsolės tekstas, mirksi žymeklis arba vaizdas trūkčioja perkraunant**: tty1 konsolė
 (prisijungimo raginimas) gali trukdyti. Išjunkite ją:
