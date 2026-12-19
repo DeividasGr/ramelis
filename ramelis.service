@@ -1,0 +1,21 @@
+# Ramelis photo frame. install.sh copies this to /etc/systemd/system/ and
+# rewrites User, WorkingDirectory and ExecStart for the folder the repo is in.
+[Unit]
+Description=Ramelis photo frame
+After=network.target systemd-user-sessions.service
+# Never give up restarting.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=deividas
+SupplementaryGroups=video render
+WorkingDirectory=/home/deividas/ramelis
+Environment=PYTHONUNBUFFERED=1
+Environment=SDL_VIDEODRIVER=kmsdrm
+ExecStart=/usr/bin/python3 /home/deividas/ramelis/app.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
