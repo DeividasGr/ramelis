@@ -17,6 +17,7 @@ import re
 import signal
 import socket
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -24,7 +25,10 @@ import uuid
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
 import pygame  # noqa: E402
+from flask import Flask, Response, abort, jsonify, request, send_from_directory  # noqa: E402
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps  # noqa: E402
+from werkzeug.exceptions import HTTPException  # noqa: E402
+from werkzeug.serving import make_server  # noqa: E402
 
 SCREEN_W, SCREEN_H = 1024, 600
 THUMB_SIZE = 240
@@ -332,6 +336,323 @@ class Playlist:
         return photos[i % len(photos)]
 
 
+# --- Web control page (background thread) -----------------------------------------
+
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # per request; the page sends one photo per request
+
+ERROR_MESSAGES = {
+    400: "Neteisinga užklausa.",
+    404: "Nerasta.",
+    405: "Neleistinas veiksmas.",
+    413: "Failas per didelis.",
+}
+
+
+def create_app(state):
+    app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+    # One image at a time: decoding a big photo takes ~100 MB of RAM on the Pi.
+    process_lock = threading.Lock()
+
+    @app.errorhandler(HTTPException)
+    def http_error(exc):
+        return jsonify(error=ERROR_MESSAGES.get(exc.code, exc.name)), exc.code
+
+    @app.errorhandler(Exception)
+    def server_error(exc):
+        log.exception("Request failed")
+        return jsonify(error="Serverio klaida: %s" % exc), 500
+
+    @app.get("/")
+    def index():
+        return Response(INDEX_HTML, mimetype="text/html")
+
+    @app.get("/api/state")
+    def api_state():
+        snap = state.snapshot()
+        return jsonify(photos=snap["photos"][::-1],  # newest first
+                       current=snap["current"], settings=snap["settings"],
+                       intervals=list(INTERVALS))
+
+    @app.post("/api/upload")
+    def api_upload():
+        files = [f for f in request.files.getlist("photos") if f.filename]
+        if not files:
+            return jsonify(error="Nepasirinktas joks failas.", saved=[], errors=[]), 400
+        saved, errors = [], []
+        for f in files:
+            try:
+                with process_lock:
+                    name = process_upload(f.stream, state.photos_dir, state.thumbs_dir)
+            except NotAnImage:
+                log.info("Rejected %r: not an image", f.filename)
+                errors.append("%s: tai ne nuotrauka arba failas sugadintas" % f.filename)
+                continue
+            finally:
+                f.close()
+            state.add_photo(name, show=True)  # newest upload goes on screen at once
+            saved.append(name)
+            log.info("Uploaded %r as %s", f.filename, name)
+        if not saved:
+            return jsonify(error="; ".join(errors), saved=saved, errors=errors), 415
+        return jsonify(saved=saved, errors=errors)
+
+    @app.delete("/api/photos/<name>")
+    def api_delete(name):
+        if not is_valid_name(name) or not state.delete_photo(name):
+            abort(404)
+        log.info("Deleted %s", name)
+        return jsonify(ok=True)
+
+    @app.post("/api/photos/<name>/show")
+    def api_show(name):
+        if not is_valid_name(name) or not state.request_show(name):
+            abort(404)
+        return jsonify(ok=True)
+
+    @app.post("/api/next")
+    def api_next():
+        state.request_next()
+        return jsonify(ok=True)
+
+    @app.post("/api/settings")
+    def api_settings():
+        try:
+            settings = state.update_settings(request.get_json(silent=True))
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+        return jsonify(settings=settings)
+
+    @app.get("/thumbs/<name>")
+    def thumb(name):
+        if not is_valid_name(name):
+            abort(404)
+        # Names are unique and never reused, so the browser may cache forever.
+        return send_from_directory(state.thumbs_dir, name, max_age=365 * 24 * 3600)
+
+    return app
+
+
+INDEX_HTML = """<!doctype html>
+<html lang="lt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#121212">
+<title>Ramelis</title>
+<style>
+  :root { color-scheme: dark; --bg: #121212; --card: #1e1e1e; --line: #333; --fg: #eee;
+          --muted: #999; --accent: #4f8cff; --danger: #ff6b61; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { max-width: 720px; margin: 0 auto; padding: 16px 16px 8px;
+           display: flex; justify-content: space-between; align-items: baseline; }
+  h1 { margin: 0; font-size: 1.5rem; }
+  h2 { margin: 0 0 12px; font-size: 1.05rem; color: var(--muted); font-weight: 500; }
+  main { max-width: 720px; margin: 0 auto; padding: 0 12px 40px; }
+  section { background: var(--card); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+  button, select { font: inherit; color: var(--fg); background: #2a2a2a; border: 1px solid var(--line);
+                   border-radius: 10px; padding: 10px 14px; min-height: 48px; cursor: pointer; }
+  button:disabled { opacity: .5; }
+  .primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .off { color: var(--danger); }
+  .wide { width: 100%; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .row > * { flex: 1 1 150px; }
+  .row + .row { margin-top: 10px; }
+  label { display: flex; align-items: center; gap: 10px; min-height: 48px; }
+  label select { flex: 1; }
+  input[type=checkbox] { width: 24px; height: 24px; accent-color: var(--accent); }
+  .muted { color: var(--muted); font-size: .9rem; }
+  #msg { margin: 10px 2px 0; }
+  #msg:empty { display: none; }
+  #msg.error { color: var(--danger); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; }
+  .tile { position: relative; aspect-ratio: 1; border-radius: 10px; overflow: hidden; background: #000; }
+  .tile img { width: 100%; height: 100%; object-fit: cover; display: block; cursor: pointer; }
+  .tile.current { outline: 3px solid var(--accent); outline-offset: -3px; }
+  .tile .del { position: absolute; top: 4px; right: 4px; width: 36px; height: 36px; min-height: 0;
+               padding: 0; border: 0; border-radius: 50%; background: rgba(0,0,0,.6); font-size: 18px; }
+  .empty { grid-column: 1 / -1; text-align: center; color: var(--muted); padding: 24px 0; }
+</style>
+</head>
+<body>
+<header><h1>Ramelis</h1><span id="count" class="muted"></span></header>
+<main>
+  <section>
+    <input id="file" type="file" accept="image/*" multiple hidden>
+    <button id="upload" class="primary wide">Įkelti nuotraukas</button>
+    <div id="msg" class="muted"></div>
+  </section>
+
+  <section>
+    <div class="row">
+      <button id="next">Kita nuotrauka &#9654;</button>
+      <button id="screen">Ekranas</button>
+    </div>
+    <div class="row">
+      <label>Keisti kas <select id="interval"></select></label>
+      <label><input id="shuffle" type="checkbox"> Maišyti</label>
+    </div>
+  </section>
+
+  <section>
+    <h2>Nuotraukos</h2>
+    <div id="grid" class="grid"></div>
+    <p class="muted">Paspauskite nuotrauką, kad ji iškart būtų parodyta ekrane.</p>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const LABELS = {10: "10 s", 30: "30 s", 60: "1 min", 300: "5 min", 900: "15 min", 3600: "1 val."};
+let state = null;
+let gridKey = null;
+
+function say(text, isError) {
+  $("msg").textContent = text;
+  $("msg").className = isError ? "error" : "muted";
+}
+
+async function api(method, url, body) {
+  const opts = {method, headers: {}};
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(url, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("Klaida " + res.status));
+  return data;
+}
+
+function renderSettings() {
+  const s = state.settings;
+  const sel = $("interval");
+  if (!sel.options.length) {
+    for (const sec of state.intervals) sel.add(new Option(LABELS[sec] || sec + " s", sec));
+  }
+  sel.value = String(s.interval);
+  $("shuffle").checked = s.shuffle;
+  $("screen").textContent = s.screen_on ? "Ekranas: įjungtas" : "Ekranas: išjungtas";
+  $("screen").classList.toggle("off", !s.screen_on);
+}
+
+function renderGrid() {
+  const key = state.photos.join(",");
+  const grid = $("grid");
+  if (key !== gridKey) {  // rebuild only when the photo list changed
+    gridKey = key;
+    grid.replaceChildren();
+    if (!state.photos.length) {
+      const p = document.createElement("p");
+      p.className = "empty";
+      p.textContent = "Nuotraukų dar nėra. Įkelkite pirmąją!";
+      grid.append(p);
+    }
+    for (const name of state.photos) {
+      const tile = document.createElement("div");
+      tile.className = "tile";
+      tile.dataset.name = name;
+      const img = document.createElement("img");
+      img.src = "/thumbs/" + name;
+      img.loading = "lazy";
+      img.alt = "";
+      img.onclick = () => showPhoto(name);
+      const del = document.createElement("button");
+      del.className = "del";
+      del.textContent = "\\u2715";
+      del.title = "Ištrinti";
+      del.setAttribute("aria-label", "Ištrinti");
+      del.onclick = () => deletePhoto(name);
+      tile.append(img, del);
+      grid.append(tile);
+    }
+  }
+  for (const tile of grid.querySelectorAll(".tile")) {
+    tile.classList.toggle("current", tile.dataset.name === state.current);
+  }
+  $("count").textContent = state.photos.length ? state.photos.length + " nuotr." : "";
+}
+
+async function refresh() {
+  try {
+    state = await api("GET", "/api/state");
+    renderSettings();
+    renderGrid();
+  } catch (e) {
+    say("Nepavyko pasiekti rėmelio: " + e.message, true);
+  }
+}
+
+async function saveSettings(patch) {
+  try {
+    const data = await api("POST", "/api/settings", patch);
+    state.settings = data.settings;
+  } catch (e) {
+    say(e.message, true);
+  }
+  renderSettings();
+}
+
+async function showPhoto(name) {
+  try { await api("POST", "/api/photos/" + name + "/show"); setTimeout(refresh, 1500); }
+  catch (e) { say(e.message, true); }
+}
+
+async function deletePhoto(name) {
+  if (!confirm("Ištrinti šią nuotrauką?")) return;
+  try { await api("DELETE", "/api/photos/" + name); say("Nuotrauka ištrinta."); }
+  catch (e) { say(e.message, true); }
+  refresh();
+}
+
+$("upload").onclick = () => $("file").click();
+
+$("file").onchange = async (event) => {
+  const files = [...event.target.files];
+  event.target.value = "";
+  if (!files.length) return;
+  $("upload").disabled = true;
+  let ok = 0;
+  const errors = [];
+  // One photo per request: less memory on the Pi, and each shows up as soon as it is done.
+  for (let i = 0; i < files.length; i++) {
+    say("Įkeliama " + (i + 1) + " iš " + files.length + "…");
+    const form = new FormData();
+    form.append("photos", files[i], files[i].name);
+    try {
+      const res = await fetch("/api/upload", {method: "POST", body: form});
+      const data = await res.json().catch(() => ({}));
+      ok += (data.saved || []).length;
+      if (data.errors && data.errors.length) errors.push(...data.errors);
+      else if (!res.ok) errors.push(files[i].name + ": " + (data.error || "klaida " + res.status));
+    } catch (e) {
+      errors.push(files[i].name + ": ryšio klaida");
+    }
+    await refresh();
+  }
+  $("upload").disabled = false;
+  say("Įkelta: " + ok + (errors.length ? ". Nepavyko: " + errors.join("; ") : "."), errors.length > 0);
+};
+
+$("next").onclick = async () => {
+  try { await api("POST", "/api/next"); setTimeout(refresh, 1500); }
+  catch (e) { say(e.message, true); }
+};
+$("screen").onclick = () => saveSettings({screen_on: !state.settings.screen_on});
+$("interval").onchange = (e) => saveSettings({interval: Number(e.target.value)});
+$("shuffle").onchange = (e) => saveSettings({shuffle: e.target.checked});
+
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+</script>
+</body>
+</html>
+"""
+
+
 # --- Slideshow (main thread) ------------------------------------------------------
 
 def get_ip():
@@ -540,8 +861,18 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)  # no line per request
     state = State(args.data)
+    # Big uploads are spooled to disk by Werkzeug. Keep them on the SD card:
+    # on Debian 13 /tmp is a RAM disk, and the Pi only has 1 GB.
+    tempfile.tempdir = state.tmp_dir
     repair_data(state)
+
+    # Bind the port here, so a busy port stops the app (and systemd retries)
+    # instead of leaving a slideshow without its control page.
+    server = make_server(args.host, args.port, create_app(state), threaded=True)
+    threading.Thread(target=server.serve_forever, name="web", daemon=True).start()
+    log.info("Control page: %s", web_address(args.port))
 
     show = Slideshow(state, port=args.port, windowed=args.windowed)
     signal.signal(signal.SIGTERM, show.stop)  # systemctl stop: exit cleanly
@@ -549,6 +880,8 @@ def main(argv=None):
         show.run()
     except KeyboardInterrupt:
         pass
+    finally:
+        server.shutdown()
     log.info("Bye")
 
 
