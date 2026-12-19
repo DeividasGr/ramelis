@@ -7,17 +7,24 @@ One process, two threads:
 Everything the two threads share lives in `State` and is guarded by its lock.
 """
 
+import argparse
 import bisect
 import json
 import logging
 import os
 import random
 import re
+import signal
+import socket
+import sys
 import threading
 import time
 import uuid
 
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+
+import pygame  # noqa: E402
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps  # noqa: E402
 
 SCREEN_W, SCREEN_H = 1024, 600
 THUMB_SIZE = 240
@@ -25,6 +32,11 @@ PHOTO_QUALITY = 88
 THUMB_QUALITY = 80
 INTERVALS = (10, 30, 60, 300, 900, 3600)  # seconds
 DEFAULT_SETTINGS = {"interval": 30, "screen_on": True, "shuffle": False}
+DEFAULT_PORT = 8080
+FADE_SECONDS = 1.0
+FADE_FPS = 30
+IDLE_WAIT = 0.25  # seconds; how often the idle display loop looks at events
+IP_RECHECK_SECONDS = 30
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # We generate every name ourselves: <ms timestamp>_<random hex>.jpg, so sorting
@@ -318,3 +330,227 @@ class Playlist:
         # In upload order, wrapping around. bisect also works if current was deleted.
         i = bisect.bisect_right(photos, current) if current else 0
         return photos[i % len(photos)]
+
+
+# --- Slideshow (main thread) ------------------------------------------------------
+
+def get_ip():
+    """IP of the interface with the default route. Sends no packets."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.0.2.1", 80))  # TEST-NET address; connect() on UDP sends nothing
+        return s.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def web_address(port):
+    host = get_ip() or socket.gethostname() + ".local"
+    return "http://%s:%d" % (host, port)
+
+
+class Slideshow:
+    """Draws photos full screen and crossfades between them.
+
+    Must run in the main thread (SDL requirement). Call step() in a loop, or run()."""
+
+    def __init__(self, state, port=DEFAULT_PORT, windowed=False):
+        self.state = state
+        self.port = port
+        if not windowed:
+            # Raspberry Pi without a desktop: draw straight to the screen via DRM/KMS.
+            os.environ.setdefault("SDL_VIDEODRIVER", "kmsdrm")
+        # Only the parts we need: no audio, no joystick.
+        pygame.display.init()
+        pygame.font.init()
+        if windowed:
+            pygame.display.set_caption("Ramelis")
+            self.screen = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+        else:
+            self.screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        pygame.mouse.set_visible(False)
+        self.size = self.screen.get_size()
+        log.info("Display %dx%d, SDL video driver %s", self.size[0], self.size[1],
+                 pygame.display.get_driver())
+        if self.size != (SCREEN_W, SCREEN_H):
+            log.warning("Screen is not %dx%d, photos will be scaled", SCREEN_W, SCREEN_H)
+
+        self.playlist = Playlist()
+        self.running = True
+        self.shown = None        # surface on screen now
+        self.shown_key = None    # ("photo", name) | ("message", url) | ("off",)
+        self.current_name = None  # last photo shown (kept while the screen is off)
+        self.last_switch = time.monotonic()
+        self._url = None
+        self._url_checked = -IP_RECHECK_SECONDS
+
+    def stop(self, *_):
+        self.running = False
+        self.state.wake.set()
+
+    def run(self):
+        try:
+            while self.running:
+                self.step()
+        finally:
+            pygame.quit()
+
+    def step(self, wait=IDLE_WAIT):
+        """One pass of the display loop: sleep until woken or `wait` passes,
+        then work out what should be on screen and fade to it if it changed."""
+        self.state.wake.wait(wait)
+        self.state.wake.clear()
+        self._handle_events()
+        cmd = self.state.take_commands()
+        settings, photos = cmd["settings"], cmd["photos"]
+        now = time.monotonic()
+
+        if not settings["screen_on"]:
+            key = ("off",)
+        elif not photos:
+            key = ("message", self._web_address(now))
+        else:
+            current = self.current_name if self.current_name in photos else None
+            showing_photo = self.shown_key is not None and self.shown_key[0] == "photo"
+            if cmd["show"] in photos:
+                name = cmd["show"]
+            elif (cmd["next"] or current is None
+                  or (showing_photo and now - self.last_switch >= settings["interval"])):
+                name = self.playlist.next(photos, self.current_name, settings["shuffle"])
+            else:
+                name = current  # e.g. screen switched back on: resume where we were
+            key = ("photo", name)
+
+        if key == self.shown_key:
+            return
+        surface = self._render(key)
+        if surface is None:  # photo could not be loaded: skip it at the next interval
+            self.current_name = key[1]
+            self.last_switch = now
+            return
+        self._crossfade(surface)
+        self.shown, self.shown_key = surface, key
+        if key[0] == "photo":
+            self.current_name = key[1]
+            self.last_switch = time.monotonic()
+            self.state.set_current(key[1])
+        else:
+            self.state.set_current(None)
+
+    def _web_address(self, now):
+        if now - self._url_checked >= IP_RECHECK_SECONDS:  # the IP may change (DHCP)
+            self._url = web_address(self.port)
+            self._url_checked = now
+        return self._url
+
+    def _handle_events(self):
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                self.stop()
+            elif event.type == pygame.KEYDOWN:
+                if event.key in (pygame.K_ESCAPE, pygame.K_q):
+                    self.stop()
+                elif event.key in (pygame.K_RIGHT, pygame.K_SPACE):
+                    self.state.request_next()
+
+    def _render(self, key):
+        if key[0] == "photo":
+            return self._load_photo(key[1])
+        surface = pygame.Surface(self.size)
+        surface.fill((0, 0, 0))
+        if key[0] == "message":
+            self._draw_message(surface, key[1])
+        return surface
+
+    def _load_photo(self, name):
+        try:
+            img = pygame.image.load(os.path.join(self.state.photos_dir, name)).convert()
+        except (pygame.error, OSError) as exc:
+            log.error("Cannot load %s: %s", name, exc)
+            return None
+        if img.get_size() == self.size:
+            return img
+        # Another screen or mode than 1024x600: scale to fit, black bars.
+        fw, fh = fit_size(img.get_width(), img.get_height(), *self.size)
+        surface = pygame.Surface(self.size)
+        surface.fill((0, 0, 0))
+        surface.blit(pygame.transform.smoothscale(img, (fw, fh)),
+                     ((self.size[0] - fw) // 2, (self.size[1] - fh) // 2))
+        return surface
+
+    def _draw_message(self, surface, url):
+        # ASCII only: the default pygame font may lack Lithuanian letters.
+        w, h = self.size
+        lines = [
+            (h // 8, "Ramelis", (255, 255, 255)),
+            (h // 16, "Nuotrauku dar nera.", (170, 170, 170)),
+            (h // 16, "Ikelkite jas telefonu (tame paciame Wi-Fi tinkle):", (170, 170, 170)),
+            (h // 11, url, (120, 180, 255)),
+        ]
+        rendered = [pygame.font.Font(None, size).render(text, True, color)
+                    for size, text, color in lines]
+        gap = h // 25
+        y = (h - sum(r.get_height() for r in rendered) - gap * (len(rendered) - 1)) // 2
+        for r in rendered:
+            surface.blit(r, ((w - r.get_width()) // 2, y))
+            y += r.get_height() + gap
+
+    def _crossfade(self, new):
+        old = self.shown
+        if old is not None:
+            clock = pygame.time.Clock()
+            start = time.monotonic()
+            while True:
+                t = (time.monotonic() - start) / FADE_SECONDS
+                if t >= 1:
+                    break
+                self.screen.blit(old, (0, 0))
+                new.set_alpha(int(255 * t))
+                self.screen.blit(new, (0, 0))
+                pygame.display.flip()
+                pygame.event.pump()  # keep SDL responsive during the fade
+                clock.tick(FADE_FPS)
+            new.set_alpha(None)
+        self.screen.blit(new, (0, 0))
+        pygame.display.flip()
+
+
+# --- Entry point --------------------------------------------------------------------
+
+def env_flag(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Ramelis - DIY digital photo frame")
+    p.add_argument("--windowed", action="store_true",
+                   default=env_flag("RAMELIS_WINDOWED") or not sys.platform.startswith("linux"),
+                   help="desktop dev mode: a normal 1024x600 window instead of full screen "
+                        "via KMS (also RAMELIS_WINDOWED=1; default on Windows/macOS)")
+    p.add_argument("--data", default=os.environ.get("RAMELIS_DATA") or os.path.join(BASE_DIR, "data"),
+                   help="folder for photos, thumbnails and settings (default: ./data)")
+    p.add_argument("--host", default="0.0.0.0", help="web server address (default: all)")
+    p.add_argument("--port", type=int, default=int(os.environ.get("RAMELIS_PORT") or DEFAULT_PORT),
+                   help="web server port (default: 8080)")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    state = State(args.data)
+    repair_data(state)
+
+    show = Slideshow(state, port=args.port, windowed=args.windowed)
+    signal.signal(signal.SIGTERM, show.stop)  # systemctl stop: exit cleanly
+    try:
+        show.run()
+    except KeyboardInterrupt:
+        pass
+    log.info("Bye")
+
+
+if __name__ == "__main__":
+    main()
