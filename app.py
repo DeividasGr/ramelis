@@ -509,6 +509,7 @@ const $ = (id) => document.getElementById(id);
 const LABELS = {10: "10 s", 30: "30 s", 60: "1 min", 300: "5 min", 900: "15 min", 3600: "1 val."};
 let state = null;
 let gridKey = null;
+let offline = false;  // last refresh failed: clear the message once it works again
 
 function say(text, isError) {
   $("msg").textContent = text;
@@ -581,8 +582,10 @@ async function refresh() {
     state = await api("GET", "/api/state");
     renderSettings();
     renderGrid();
+    if (offline) { offline = false; say(""); }
   } catch (e) {
-    say("Nepavyko pasiekti rėmelio: " + e.message, true);
+    offline = true;
+    say("Nepavyko pasiekti rėmelio (" + e.message + "). Bandoma iš naujo…", true);
   }
 }
 
