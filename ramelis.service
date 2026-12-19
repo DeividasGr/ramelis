@@ -13,7 +13,6 @@ User=deividas
 SupplementaryGroups=video render tty
 WorkingDirectory=/home/deividas/ramelis
 Environment=PYTHONUNBUFFERED=1
-Environment=SDL_VIDEODRIVER=kmsdrm
 ExecStart=/usr/bin/python3 /home/deividas/ramelis/app.py
 Restart=always
 RestartSec=5

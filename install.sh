@@ -29,8 +29,8 @@ main() {
     [ "$(id -u)" -eq 0 ] && sudo=""
 
     # libgbm1, libegl1, libegl-mesa0, libgles2, libgl1-mesa-dri: the Mesa EGL/GLES
-    # stack SDL's KMS/DRM driver needs. Without it SDL fails with "EGL not
-    # initialized" (app.py then falls back to /dev/fb0, but KMS is smoother).
+    # stack for the optional SDL KMS/DRM output (RAMELIS_OUTPUT=kms). The default
+    # output, /dev/fb0, does not need it.
     local packages=(python3-pygame python3-flask python3-pil
                     libgbm1 libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri)
     local missing=() pkg

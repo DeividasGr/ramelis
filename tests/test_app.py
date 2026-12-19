@@ -330,40 +330,51 @@ class FramebufferTest(unittest.TestCase):
         self.assertEqual(buf[:3], bytes([30, 20, 10]))  # B, G, R in memory
 
 
-class FramebufferFallbackTest(TempDataMixin, unittest.TestCase):
-    """KMS/DRM cannot start here (no DRM device), just like on the Pi with
-    "EGL not initialized": the slideshow must fall back to the framebuffer."""
+class FramebufferOutputTest(TempDataMixin, unittest.TestCase):
+    """Full screen mode draws into the framebuffer (a bytearray stands in for /dev/fb0)."""
 
     def setUp(self):
         super().setUp()
         self.buf = bytearray(1024 * 600 * 2)
         fake = app.Framebuffer(self.buf, (1024, 600), 16, (0xF800, 0x07E0, 0x001F, 0), 2048)
-        self._saved = (app.Framebuffer.open, app.quiet_console, os.environ.get("SDL_VIDEODRIVER"))
+        self._saved = (app.Framebuffer.open, app.quiet_console,
+                       os.environ.get("SDL_VIDEODRIVER"), os.environ.pop("RAMELIS_OUTPUT", None))
         app.Framebuffer.open = classmethod(lambda cls, path="/dev/fb0": fake)
         app.quiet_console = lambda tty="/dev/tty1": None
-        os.environ["SDL_VIDEODRIVER"] = "kmsdrm"
         self._fade, app.FADE_SECONDS = app.FADE_SECONDS, 0.05
 
     def tearDown(self):
         app.pygame.quit()
-        app.Framebuffer.open, app.quiet_console, driver = self._saved
+        app.Framebuffer.open, app.quiet_console, driver, output = self._saved
         os.environ["SDL_VIDEODRIVER"] = driver or "dummy"
+        if output is not None:
+            os.environ["RAMELIS_OUTPUT"] = output
         app.FADE_SECONDS = self._fade
         super().tearDown()
 
-    def test_falls_back_and_draws_into_framebuffer(self):
+    def test_draws_into_framebuffer_by_default(self):
+        os.environ["SDL_VIDEODRIVER"] = "kmsdrm"  # as in the service: must not be used
         show = app.Slideshow(self.state, windowed=False)
         self.assertIsNotNone(show.fb)
+        self.assertEqual(app.pygame.display.get_driver(), "dummy")
         self.assertEqual(show.size, (1024, 600))
-        show.step(0)  # help message: white/blue text on black
+        show.step(0)  # help message: text on black
         self.assertTrue(any(self.buf))
         self.add()
         show.step(0)
         self.assertEqual(show.shown_key[0], "photo")
-        # The 4:3 test photo spans x=112..911 and is red on the left: check x=300 (RGB565, little-endian).
+        # The 4:3 test photo spans x=112..911 and is red on the left: check x=300
         px = int.from_bytes(self.buf[(300 * 1024 + 300) * 2:(300 * 1024 + 300) * 2 + 2], "little")
         self.assertGreater(px >> 11, 20)          # lots of red
         self.assertLess(px & 0x1F, 10)            # little blue
+
+    def test_without_framebuffer_tries_kms(self):
+        def missing(cls, path="/dev/fb0"):
+            raise FileNotFoundError(path)
+        app.Framebuffer.open = classmethod(missing)
+        with self.assertRaises(app.pygame.error):  # no DRM device in the test machine either
+            app.Slideshow(self.state, windowed=False)
+        self.assertEqual(os.environ["SDL_VIDEODRIVER"], "kmsdrm")
 
 
 if __name__ == "__main__":

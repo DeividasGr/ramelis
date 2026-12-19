@@ -4,8 +4,9 @@ Pasidaryk pats skaitmeninis nuotraukų rėmelis su Raspberry Pi. Nuotraukos rodo
 HDMI ekraną su švelniu perėjimu, o valdomos iš telefono naršyklės namų Wi-Fi tinkle:
 įkelti, ištrinti, kita nuotrauka, ekranas įj./išj., keitimo intervalas ir maišymas.
 
-Darbalaukio nereikia: programa piešia tiesiai į ekraną per DRM/KMS (pygame/SDL2,
-`SDL_VIDEODRIVER=kmsdrm`). Paleidžiama automatiškai įsijungus Pi (systemd paslauga).
+Darbalaukio nereikia: programa piešia tiesiai į ekraną per Linux framebuffer (`/dev/fb0`,
+tą patį kelią, kuriuo rodoma konsolė), o kadrus paruošia pygame. Pasirinktinai galima naudoti
+SDL2 KMS/DRM (`RAMELIS_OUTPUT=kms`). Paleidžiama automatiškai įsijungus Pi (systemd paslauga).
 
 ## Aparatūra
 
@@ -116,22 +117,21 @@ http://ramelis.local:8080.
 
 ## Trikčių šalinimas
 
-**Žurnale `pygame.error: EGL not initialized`** arba `SDL kmsdrm display failed ... using the framebuffer`:
-SDL KMS/DRM tvarkyklei reikia Mesa EGL bibliotekų. `./update.sh` (arba `./install.sh`) įdiegia
-trūkstamas (`libegl-mesa0`, `libgles2` ir kt.). Kol jos neveikia, Ramelis pats pereina į atsarginį
-režimą: piešia tiesiai į `/dev/fb0` (be GPU). Rėmelis veikia, tik perėjimai gali būti ne tokie
-sklandūs, o konsolės žymeklis gali matytis, jei neišjungtas `getty@tty1` (žr. žemiau).
-Režimą galima pasirinkti priverstinai: `sudo systemctl edit ramelis`, įrašykite
+**Ekrano išvestis.** Žurnale (`journalctl -u ramelis -b | grep Display`) matosi, kuri naudojama:
+`output framebuffer` (numatytoji, `/dev/fb0`) arba `output SDL KMSDRM`. Ant Pi 3 su `vc4` SDL
+KMS/DRM rodė tik juodą ekraną (o be Mesa EGL bibliotekų lūždavo su `EGL not initialized`),
+todėl numatytoji yra framebuffer. Norint išbandyti KMS: `sudo systemctl edit ramelis`, įrašykite
 
 ```ini
 [Service]
-Environment=RAMELIS_OUTPUT=fbdev
+Environment=RAMELIS_OUTPUT=kms
 ```
 
-(`fbdev` = tik framebuffer, `kms` = tik KMS be atsarginio režimo), išsaugokite ir
-`sudo systemctl restart ramelis`. Šis nustatymas išlieka ir po `./update.sh`.
+ir `sudo systemctl restart ramelis`. Šis nustatymas išlieka ir po `./update.sh`; grąžinti:
+`sudo systemctl revert ramelis`. Po KMS bandymo **perkraukite Pi** (`sudo reboot`): SDL išeidamas
+gali palikti HDMI išvestį juodą, kol sistema nepaleidžiama iš naujo.
 
-**Juodas ekranas arba `kmsdrm` klaida žurnale** (`journalctl -u ramelis -b`):
+**Juodas ekranas** (`journalctl -u ramelis -b`):
 - `/boot/firmware/config.txt` turi būti eilutė `dtoverlay=vc4-kms-v3d`.
 - Ar ekranas aptiktas: `cat /sys/class/drm/card*-HDMI-A-1/status` turi rodyti `connected`.
   Įjunkite ekraną prieš Pi arba perkraukite Pi su įjungtu ekranu.

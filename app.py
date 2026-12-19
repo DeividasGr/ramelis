@@ -683,10 +683,8 @@ FBIOGET_FSCREENINFO = 0x4602
 
 
 class Framebuffer:
-    """Fallback output: copy finished frames straight into the Linux framebuffer
-    (/dev/fb0). Needs no GPU, EGL or Mesa, only the `video` group.
-
-    Used when SDL's KMS/DRM driver cannot start (e.g. "EGL not initialized")."""
+    """Default output on the Pi: copy finished frames straight into the Linux
+    framebuffer (/dev/fb0). Needs no GPU, EGL or Mesa, only the `video` group."""
 
     def __init__(self, buf, size, bpp, masks, stride, offset=0):
         self.buf = buf            # writable buffer: the mmap'ed framebuffer memory
@@ -778,27 +776,26 @@ class Slideshow:
         self._url_checked = -IP_RECHECK_SECONDS
 
     def _open_fullscreen(self):
-        """Raspberry Pi without a desktop. First choice: SDL's KMS/DRM driver.
-        If it fails (it needs a working Mesa EGL stack), draw into /dev/fb0.
-        RAMELIS_OUTPUT=fbdev skips KMS/DRM, RAMELIS_OUTPUT=kms disables the fallback."""
-        output = os.environ.get("RAMELIS_OUTPUT", "auto").strip().lower()
-        if output != "fbdev":
-            os.environ.setdefault("SDL_VIDEODRIVER", "kmsdrm")
+        """Raspberry Pi without a desktop. Default: draw into the Linux framebuffer
+        (/dev/fb0), the same path the boot console uses. SDL's KMS/DRM driver is
+        only used if the framebuffer is missing, or with RAMELIS_OUTPUT=kms: on a
+        Pi 3 with vc4 it gave a black screen (and it needs the Mesa EGL stack)."""
+        output = os.environ.get("RAMELIS_OUTPUT", "fbdev").strip().lower()
+        if output != "kms":
+            path = os.environ.get("RAMELIS_FBDEV", "/dev/fb0")
             try:
+                self.fb = Framebuffer.open(path)
+            except (OSError, RuntimeError) as exc:
+                log.warning("Framebuffer %s not usable (%s), trying SDL KMS/DRM", path, exc)
+            else:
+                quiet_console()
+                # SDL only draws off-screen here; _present() copies each frame to /dev/fb0.
+                os.environ["SDL_VIDEODRIVER"] = "dummy"
                 pygame.display.init()
-                return pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
-            except pygame.error as exc:
-                if output == "kms":
-                    raise
-                log.warning("SDL %s display failed (%s), using the framebuffer instead",
-                            os.environ.get("SDL_VIDEODRIVER"), exc)
-                pygame.display.quit()
-        self.fb = Framebuffer.open(os.environ.get("RAMELIS_FBDEV", "/dev/fb0"))
-        quiet_console()
-        # SDL only draws off-screen here; _present() copies each frame to /dev/fb0.
-        os.environ["SDL_VIDEODRIVER"] = "dummy"
+                return pygame.display.set_mode(self.fb.size)
+        os.environ["SDL_VIDEODRIVER"] = "kmsdrm"
         pygame.display.init()
-        return pygame.display.set_mode(self.fb.size)
+        return pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
 
     def _present(self):
         if self.fb:
