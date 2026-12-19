@@ -11,11 +11,13 @@ import argparse
 import bisect
 import json
 import logging
+import mmap
 import os
 import random
 import re
 import signal
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -675,6 +677,74 @@ def web_address(port):
     return "http://%s:%d" % (host, port)
 
 
+# Linux framebuffer ioctls (linux/fb.h)
+FBIOGET_VSCREENINFO = 0x4600
+FBIOGET_FSCREENINFO = 0x4602
+
+
+class Framebuffer:
+    """Fallback output: copy finished frames straight into the Linux framebuffer
+    (/dev/fb0). Needs no GPU, EGL or Mesa, only the `video` group.
+
+    Used when SDL's KMS/DRM driver cannot start (e.g. "EGL not initialized")."""
+
+    def __init__(self, buf, size, bpp, masks, stride, offset=0):
+        self.buf = buf            # writable buffer: the mmap'ed framebuffer memory
+        self.size = size          # visible (width, height)
+        self.stride = stride      # bytes per framebuffer line
+        self.offset = offset      # byte offset of the visible area (panning)
+        self.row_bytes = size[0] * (bpp // 8)
+        # Frames are blitted into this surface, which has the framebuffer's own
+        # pixel format (often RGB565), so SDL does the colour conversion in C.
+        self.surface = pygame.Surface(size, 0, bpp, masks)
+
+    @classmethod
+    def open(cls, path="/dev/fb0"):
+        import fcntl  # Linux only
+        fd = os.open(path, os.O_RDWR)
+        try:
+            var = bytearray(160)  # struct fb_var_screeninfo
+            fcntl.ioctl(fd, FBIOGET_VSCREENINFO, var, True)
+            xres, yres, _, _, xoff, yoff, bpp, _ = struct.unpack_from("8I", var, 0)
+            fields = struct.unpack_from("12I", var, 32)  # red, green, blue, transp bitfields
+            fix = bytearray(128)  # struct fb_fix_screeninfo (native layout)
+            fcntl.ioctl(fd, FBIOGET_FSCREENINFO, fix, True)
+            fixed = struct.unpack_from("@16sLIIIIHHHI", fix, 0)
+            smem_len, line_length = fixed[2], fixed[-1]
+            if bpp not in (16, 24, 32):
+                raise RuntimeError("%s: unsupported %d bits per pixel" % (path, bpp))
+            masks = tuple(((1 << fields[i * 3 + 1]) - 1) << fields[i * 3] for i in range(3)) + (0,)
+            buf = mmap.mmap(fd, smem_len, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        finally:
+            os.close(fd)  # the mapping stays valid
+        log.info("Framebuffer %s: %dx%d, %d bpp, stride %d", path, xres, yres, bpp, line_length)
+        return cls(buf, (xres, yres), bpp, masks, line_length,
+                   yoff * line_length + xoff * (bpp // 8))
+
+    def show(self, frame):
+        self.surface.blit(frame, (0, 0))
+        data = self.surface.get_buffer().raw
+        pitch = self.surface.get_pitch()
+        h = self.size[1]
+        o = self.offset
+        if pitch == self.stride:
+            self.buf[o:o + pitch * h] = data[:pitch * h]
+        else:
+            n = self.row_bytes
+            for y in range(h):
+                self.buf[o + y * self.stride:o + y * self.stride + n] = data[y * pitch:y * pitch + n]
+
+
+def quiet_console(tty="/dev/tty1"):
+    """Framebuffer mode only: hide the text console's blinking cursor and turn off
+    console blanking, so they do not draw over the photos. Needs the `tty` group."""
+    try:
+        with open(tty, "w") as f:
+            f.write("\033[?25l\033[9;0]\033[14;0]\033[2J")  # cursor off, no blank, clear
+    except OSError as exc:
+        log.warning("Cannot quiet %s (%s): the console cursor may show", tty, exc)
+
+
 class Slideshow:
     """Draws photos full screen and crossfades between them.
 
@@ -683,21 +753,18 @@ class Slideshow:
     def __init__(self, state, port=DEFAULT_PORT, windowed=False):
         self.state = state
         self.port = port
-        if not windowed:
-            # Raspberry Pi without a desktop: draw straight to the screen via DRM/KMS.
-            os.environ.setdefault("SDL_VIDEODRIVER", "kmsdrm")
-        # Only the parts we need: no audio, no joystick.
-        pygame.display.init()
+        self.fb = None  # Framebuffer when drawing to /dev/fb0 instead of via SDL
         pygame.font.init()
         if windowed:
+            pygame.display.init()
             pygame.display.set_caption("Ramelis")
             self.screen = pygame.display.set_mode((SCREEN_W, SCREEN_H))
         else:
-            self.screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+            self.screen = self._open_fullscreen()
         pygame.mouse.set_visible(False)
         self.size = self.screen.get_size()
-        log.info("Display %dx%d, SDL video driver %s", self.size[0], self.size[1],
-                 pygame.display.get_driver())
+        log.info("Display %dx%d, output %s", self.size[0], self.size[1],
+                 "framebuffer" if self.fb else "SDL " + pygame.display.get_driver())
         if self.size != (SCREEN_W, SCREEN_H):
             log.warning("Screen is not %dx%d, photos will be scaled", SCREEN_W, SCREEN_H)
 
@@ -709,6 +776,35 @@ class Slideshow:
         self.last_switch = time.monotonic()
         self._url = None
         self._url_checked = -IP_RECHECK_SECONDS
+
+    def _open_fullscreen(self):
+        """Raspberry Pi without a desktop. First choice: SDL's KMS/DRM driver.
+        If it fails (it needs a working Mesa EGL stack), draw into /dev/fb0.
+        RAMELIS_OUTPUT=fbdev skips KMS/DRM, RAMELIS_OUTPUT=kms disables the fallback."""
+        output = os.environ.get("RAMELIS_OUTPUT", "auto").strip().lower()
+        if output != "fbdev":
+            os.environ.setdefault("SDL_VIDEODRIVER", "kmsdrm")
+            try:
+                pygame.display.init()
+                return pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+            except pygame.error as exc:
+                if output == "kms":
+                    raise
+                log.warning("SDL %s display failed (%s), using the framebuffer instead",
+                            os.environ.get("SDL_VIDEODRIVER"), exc)
+                pygame.display.quit()
+        self.fb = Framebuffer.open(os.environ.get("RAMELIS_FBDEV", "/dev/fb0"))
+        quiet_console()
+        # SDL only draws off-screen here; _present() copies each frame to /dev/fb0.
+        os.environ["SDL_VIDEODRIVER"] = "dummy"
+        pygame.display.init()
+        return pygame.display.set_mode(self.fb.size)
+
+    def _present(self):
+        if self.fb:
+            self.fb.show(self.screen)
+        else:
+            pygame.display.flip()
 
     def stop(self, *_):
         self.running = False
@@ -833,12 +929,12 @@ class Slideshow:
                 self.screen.blit(old, (0, 0))
                 new.set_alpha(int(255 * t))
                 self.screen.blit(new, (0, 0))
-                pygame.display.flip()
+                self._present()
                 pygame.event.pump()  # keep SDL responsive during the fade
                 clock.tick(FADE_FPS)
             new.set_alpha(None)
         self.screen.blit(new, (0, 0))
-        pygame.display.flip()
+        self._present()
 
 
 # --- Entry point --------------------------------------------------------------------

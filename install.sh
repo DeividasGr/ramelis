@@ -4,7 +4,7 @@
 #     ./install.sh
 #
 # Safe to run again (idempotent). Works wherever the repo was cloned.
-# --skip-apt: do not install packages (update.sh uses this).
+# Packages are only installed when some are missing; --skip-apt never installs.
 set -euo pipefail
 
 main() {
@@ -28,12 +28,24 @@ main() {
     local sudo=sudo
     [ "$(id -u)" -eq 0 ] && sudo=""
 
-    if [ "$skip_apt" -eq 0 ]; then
-        echo "==> Diegiami paketai"
+    # libgbm1, libegl1, libegl-mesa0, libgles2, libgl1-mesa-dri: the Mesa EGL/GLES
+    # stack SDL's KMS/DRM driver needs. Without it SDL fails with "EGL not
+    # initialized" (app.py then falls back to /dev/fb0, but KMS is smoother).
+    local packages=(python3-pygame python3-flask python3-pil
+                    libgbm1 libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri)
+    local missing=() pkg
+    for pkg in "${packages[@]}"; do
+        dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" \
+            || missing+=("$pkg")
+    done
+    if [ "$skip_apt" -eq 0 ] && [ "${#missing[@]}" -gt 0 ]; then
+        echo "==> Diegiami paketai: ${missing[*]}"
         $sudo apt-get update
-        # libgbm1/libegl1/libgl1-mesa-dri: what SDL's KMS/DRM driver needs to draw.
-        $sudo apt-get install -y python3-pygame python3-flask python3-pil \
-            libgbm1 libegl1 libgl1-mesa-dri
+        $sudo apt-get install -y "${missing[@]}"
+    elif [ "${#missing[@]}" -gt 0 ]; then
+        echo "==> Truksta paketu (praleidziama, --skip-apt): ${missing[*]}"
+    else
+        echo "==> Paketai jau idiegti"
     fi
 
     echo "==> Duomenu aplankai: $repo_dir/data"
@@ -42,7 +54,7 @@ main() {
 
     echo "==> Vartotojo $run_user grupes (ekranas)"
     local group
-    for group in video render; do
+    for group in video render tty; do
         if getent group "$group" >/dev/null && ! id -nG "$run_user" | grep -qw "$group"; then
             $sudo usermod -aG "$group" "$run_user"
         fi

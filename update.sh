@@ -13,8 +13,9 @@ main() {
     cd "$repo_dir"
     echo "==> git pull"
     git pull --ff-only
-    # Run the (possibly just updated) installer, without apt.
-    "$repo_dir/install.sh" --skip-apt
+    # Run the (possibly just updated) installer. It only uses apt when a
+    # package the new version needs is missing.
+    "$repo_dir/install.sh"
 }
 
 # Inside main(): bash reads the whole function before git pull can change this file.

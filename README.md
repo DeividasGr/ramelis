@@ -116,11 +116,26 @@ http://ramelis.local:8080.
 
 ## Trikčių šalinimas
 
+**Žurnale `pygame.error: EGL not initialized`** arba `SDL kmsdrm display failed ... using the framebuffer`:
+SDL KMS/DRM tvarkyklei reikia Mesa EGL bibliotekų. `./update.sh` (arba `./install.sh`) įdiegia
+trūkstamas (`libegl-mesa0`, `libgles2` ir kt.). Kol jos neveikia, Ramelis pats pereina į atsarginį
+režimą: piešia tiesiai į `/dev/fb0` (be GPU). Rėmelis veikia, tik perėjimai gali būti ne tokie
+sklandūs, o konsolės žymeklis gali matytis, jei neišjungtas `getty@tty1` (žr. žemiau).
+Režimą galima pasirinkti priverstinai: `sudo systemctl edit ramelis`, įrašykite
+
+```ini
+[Service]
+Environment=RAMELIS_OUTPUT=fbdev
+```
+
+(`fbdev` = tik framebuffer, `kms` = tik KMS be atsarginio režimo), išsaugokite ir
+`sudo systemctl restart ramelis`. Šis nustatymas išlieka ir po `./update.sh`.
+
 **Juodas ekranas arba `kmsdrm` klaida žurnale** (`journalctl -u ramelis -b`):
 - `/boot/firmware/config.txt` turi būti eilutė `dtoverlay=vc4-kms-v3d`.
 - Ar ekranas aptiktas: `cat /sys/class/drm/card*-HDMI-A-1/status` turi rodyti `connected`.
   Įjunkite ekraną prieš Pi arba perkraukite Pi su įjungtu ekranu.
-- Ar vartotojas turi teises: `groups deividas` turi rodyti `video` ir `render`
+- Ar vartotojas turi teises: `groups deividas` turi rodyti `video`, `render` ir `tty`
   (`./install.sh` jas prideda), `ls -l /dev/dri`.
 - Ar ne pats ekranas išjungtas: patikrinkite mygtuką „Ekranas“ valdymo puslapyje.
 - Bandykite rankiniu būdu: `sudo systemctl stop ramelis && python3 app.py`, klaidos matysis iškart.

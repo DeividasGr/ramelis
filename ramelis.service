@@ -9,7 +9,8 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 User=deividas
-SupplementaryGroups=video render
+# video: /dev/dri and /dev/fb0, render: GPU, tty: hide the console cursor in framebuffer mode
+SupplementaryGroups=video render tty
 WorkingDirectory=/home/deividas/ramelis
 Environment=PYTHONUNBUFFERED=1
 Environment=SDL_VIDEODRIVER=kmsdrm
